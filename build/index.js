@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import axios from "axios";
 const NWS_API_BASE = "https://api.weather.gov";
 const USER_AGENT = "weather-app/1.0";
 // Create server instance
@@ -12,21 +13,31 @@ const server = new McpServer({
         tools: {},
     },
 });
+// Create axios instance with default configuration
+const api = axios.create({
+    baseURL: NWS_API_BASE,
+    headers: {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/geo+json",
+    },
+});
 // Helper function for making NWS API requests
 async function makeNWSRequest(url) {
-    const headers = {
-        "User-Agent": USER_AGENT,
-        Accept: "application/geo+json",
-    };
     try {
-        const response = await fetch(url, { headers });
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        return (await response.json());
+        const response = await api.get(url);
+        return response.data;
     }
     catch (error) {
-        console.error("Error making NWS request:", error);
+        if (axios.isAxiosError(error)) {
+            console.error("Error making NWS request:", error.message);
+            if (error.response) {
+                console.error("Response status:", error.response.status);
+                console.error("Response data:", error.response.data);
+            }
+        }
+        else {
+            console.error("Unexpected error:", error);
+        }
         return null;
     }
 }
@@ -47,8 +58,7 @@ server.tool("get-alerts", "Get weather alerts for a state", {
     state: z.string().length(2).describe("Two-letter state code (e.g. CA, NY)"),
 }, async ({ state }) => {
     const stateCode = state.toUpperCase();
-    const alertsUrl = `${NWS_API_BASE}/alerts?area=${stateCode}`;
-    const alertsData = await makeNWSRequest(alertsUrl);
+    const alertsData = await makeNWSRequest(`/alerts?area=${stateCode}`);
     if (!alertsData) {
         return {
             content: [
@@ -81,14 +91,12 @@ server.tool("get-alerts", "Get weather alerts for a state", {
         ],
     };
 });
-
 server.tool("get-forecast", "Get weather forecast for a location", {
     latitude: z.number().min(-90).max(90).describe("Latitude of the location"),
     longitude: z.number().min(-180).max(180).describe("Longitude of the location"),
 }, async ({ latitude, longitude }) => {
     // Get grid point data
-    const pointsUrl = `${NWS_API_BASE}/points/${latitude.toFixed(4)},${longitude.toFixed(4)}`;
-    const pointsData = await makeNWSRequest(pointsUrl);
+    const pointsData = await makeNWSRequest(`/points/${latitude.toFixed(4)},${longitude.toFixed(4)}`);
     if (!pointsData) {
         return {
             content: [
@@ -110,7 +118,7 @@ server.tool("get-forecast", "Get weather forecast for a location", {
             ],
         };
     }
-    // Get forecast data
+    // Get forecast data - using full URL since the forecast URL is absolute
     const forecastData = await makeNWSRequest(forecastUrl);
     if (!forecastData) {
         return {
@@ -141,22 +149,48 @@ server.tool("get-forecast", "Get weather forecast for a location", {
         `${period.shortForecast || "No forecast available"}`,
         "---",
     ].join("\n"));
-    const forecastText = `Forecast for ${latitude}, ${longitude}:\n\n${formattedForecast.join("\n")}`;
     return {
         content: [
             {
                 type: "text",
-                text: forecastText,
+                text: formattedForecast.join("\n"),
             },
         ],
     };
 });
+// Start the server
 async function main() {
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
-    console.error("Weather MCP Server running on stdio");
+    try {
+        const transport = new StdioServerTransport();
+        // Set up error handlers before connecting
+        process.on('uncaughtException', (error) => {
+            console.error('Uncaught exception:', error);
+        });
+        process.on('unhandledRejection', (reason, promise) => {
+            console.error('Unhandled rejection at:', promise, 'reason:', reason);
+        });
+        // Connect to the transport
+        await server.connect(transport);
+        console.error('Weather MCP Server running on stdio');
+        // Handle graceful shutdown
+        process.on('SIGINT', () => {
+            console.error('Received SIGINT signal');
+            process.exit(0);
+        });
+        process.on('SIGTERM', () => {
+            console.error('Received SIGTERM signal');
+            process.exit(0);
+        });
+        // Keep the process alive
+        await new Promise(() => { });
+    }
+    catch (error) {
+        console.error('Fatal error in main():', error);
+        process.exit(1);
+    }
 }
+// Start the server and handle any errors
 main().catch((error) => {
-    console.error("Fatal error in main():", error);
+    console.error('Error starting server:', error);
     process.exit(1);
 });
